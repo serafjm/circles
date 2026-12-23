@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Круги</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #fff; touch-action: none; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas></canvas>
+<script>
+const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const RANGE = 40;                    // дальность притяжения сверх зазора
+const K = 0.2;                       // насколько зазор растёт с размером кругов
+let circles = [], effects = [], pointer = null, W, H, minR, maxR;
+
+const random = (a, b) => a + Math.random() * (b - a);
+// Зазор при соседстве: мелкие держатся ближе, крупные отталкивают сильнее
+const gap = (r1, r2) => 3 + K * (r1 + r2);
+// Подвижность: маленькие быстрые, большие медленные
+const mobility = c => Math.min(1.5, (6 / c.r) ** 2);   // 1 / масса, масса ~ r²
+// Круги достаточно близко для слияния (0.5px – допуск на равновесие)
+const close = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) - a.r - b.r <= gap(a.r, b.r) + 0.5;
+const css = c => `hsl(${c.h} ${c.s}% ${c.l}%)`;
+
+function measure() {
+  W = document.documentElement.clientWidth;
+  H = document.documentElement.clientHeight;
+  const dpr = devicePixelRatio || 1;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const side = Math.min(W, H);
+  minR = Math.min(5, side / 8);      // минимальный диаметр 10px
+  maxR = side / 4;
+}
+
+// Место для нового круга: расстояние до соседей вдвое больше обычного
+function findSpot(attempts, avoid) {
+  for (let i = 0; i < attempts; i++) {
+    const x = random(minR, W - minR), y = random(minR, H - minR);
+    let limit = Math.min(maxR, x, y, W - x, H - y);
+    for (const c of circles) {
+      // решение неравенства: d - r - c.r >= 2 * gap(r, c.r)
+      limit = Math.min(limit, (Math.hypot(x - c.x, y - c.y) - 6 - c.r * (1 + 2 * K)) / (1 + 2 * K));
+      if (limit < minR) break;
+    }
+    if (pointer) limit = Math.min(limit, Math.hypot(x - pointer.x, y - pointer.y) - 2);
+    if (avoid) limit = Math.min(limit, Math.hypot(x - avoid.x, y - avoid.y) - avoid.r);
+    if (limit >= minR) return { x, y, r: random(minR, limit) };
+  }
+  return null;
+}
+
+function addCircle(spot, color = { h: random(0, 360), s: random(60, 90), l: random(40, 65) }, merged = false) {
+  circles.push({ ...spot, ...color, vx: 0, vy: 0, born: performance.now(), merged });
+}
+
+// Смешение оттенков по кругу художника (жёлтый + синий = зелёный)
+const PAINT = [0, 60, 120, 180, 240, 300, 360], SCREEN = [0, 30, 60, 120, 240, 280, 360];
+function convert(h, from, to) {
+  let i = 0;
+  while (h > from[i + 1]) i++;
+  return to[i] + (h - from[i]) / (from[i + 1] - from[i]) * (to[i + 1] - to[i]);
+}
+function mixColor(a, b) {
+  const t = b.r * b.r / (a.r * a.r + b.r * b.r);
+  const ha = convert(a.h, SCREEN, PAINT), hb = convert(b.h, SCREEN, PAINT);
+  const diff = ((hb - ha + 540) % 360) - 180;
+  return { h: convert((ha + diff * t + 360) % 360, PAINT, SCREEN),
+           s: a.s + (b.s - a.s) * t, l: a.l + (b.l - a.l) * t };
+}
+
+// Место объединённого круга: соседей он может потеснить, но не накрыть
+function mergedSpot(a, b) {
+  const r = Math.hypot(a.r, b.r);
+  if (r > maxR) return null;
+  const t = b.r * b.r / (r * r);
+  const cx = a.x + (b.x - a.x) * t, cy = a.y + (b.y - a.y) * t;
+  for (let d = 0; d <= r; d += 4) {
+    for (let k = 0; k < (d ? 16 : 1); k++) {
+      const x = cx + d * Math.cos(k * Math.PI / 8), y = cy + d * Math.sin(k * Math.PI / 8);
+      if (x < r || y < r || x > W - r || y > H - r) continue;
+      if (pointer && Math.hypot(x - pointer.x, y - pointer.y) < r + 2) continue;
+      if (circles.every(c => c === a || c === b || Math.hypot(x - c.x, y - c.y) >= r + c.r))
+        return { x, y, r };
+    }
+  }
+  return null;
+}
+
+// 0 – круги касаются, 1 – на границе зоны отталкивания
+const farness = (a, b) => Math.max(0, Math.min(1,
+  (Math.hypot(a.x - b.x, a.y - b.y) - a.r - b.r) / gap(a.r, b.r)));
+
+const flowing = c => c.merged && performance.now() - c.born < 450;
+
+function pickPair() {
+  const pairs = [];
+  for (let i = 0; i < circles.length; i++)
+    for (let j = i + 1; j < circles.length; j++) {
+      const a = circles[i], b = circles[j];
+      if (close(a, b) && !flowing(a) && !flowing(b)) pairs.push({ a, b, key: -Math.log(Math.random()) / (1.05 - farness(a, b)) });
+    }
+  pairs.sort((p, q) => p.key - q.key);
+  const found = pairs.find(p => mergedSpot(p.a, p.b));
+  return found ? [found.a, found.b] : null;
+}
+
+// Толчок соседям от слияния или уничтожения
+function shockwave(s, strong) {
+  if (calm.matches) return;
+  const reach = strong ? Math.max(W, H) * 0.6 : s.r * 2 + 60;
+  const power = strong ? 30 : Math.min(10, 2 + s.r * 0.1);
+  for (const c of circles) {
+    const dx = c.x - s.x, dy = c.y - s.y, d = Math.hypot(dx, dy) || 1;
+    const f = 1 - (d - s.r - c.r) / reach;
+    if (f > 0) {
+      ripple(c, Math.atan2(-dy, -dx), s.r);
+      // мощная волна сильнее двигает и тяжёлые круги
+      const v = power * Math.min(f, 1) * (strong ? Math.min(1.5, 6 / c.r) : mobility(c));
+      c.vx += dx / d * v;
+      c.vy += dy / d * v;
+    }
+  }
+}
+
+// Пауза перед слиянием: от 0.2 с при касании до 2 с на границе
+const mergeDelay = (a, b) => 200 + 1800 * farness(a, b);
+
+function scheduleMerge() {
+  const pair = pickPair();
+  if (!pair) return setTimeout(scheduleMerge, 200);
+  const [a, b] = pair;
+  setTimeout(() => {
+    if (circles.includes(a) && circles.includes(b) && close(a, b)) {
+      const spot = mergedSpot(a, b);
+      if (spot) {
+        const color = mixColor(a, b);
+        circles = circles.filter(c => c !== a && c !== b);
+        shockwave(spot, a.r >= BIG && b.r >= BIG);      // оба от 160px
+        addCircle(spot, color, true);
+        const goal = circles[circles.length - 1];
+        effects.push({ from: [a, b], goal, start: performance.now(), time: DROP });
+        const small = a.r < b.r ? a : b;
+        const large = small === a ? b : a;
+        const angle = Math.atan2(small.y - large.y, small.x - large.x);
+        setTimeout(() => {
+          ripple(goal, angle, small.r);
+          if (!calm.matches && large.r >= BIG && small.r <= large.r / 2)
+            goal.tint = { angle, color: css(small), start: performance.now() };
+        }, DROP);
+      }
+    }
+    scheduleMerge();
+  }, mergeDelay(a, b));
+}
+
+// Лопающийся пузырь и замена круга
+function pop(old) {
+  circles = circles.filter(c => c !== old);
+  const now = performance.now(), color = css(old);
+  shockwave(old);
+  effects.push({ stain: true, x: old.x, y: old.y, r: old.r, color: old, start: now, time: 1800 });
+  if (!calm.matches) for (let i = 0; i < 10; i++) {
+    const a = (i + random(0, 0.8)) * Math.PI / 5, far = old.r * random(1.1, 1.7);
+    effects.push({ x: old.x + Math.cos(a) * old.r * 0.8, y: old.y + Math.sin(a) * old.r * 0.8,
+      tx: old.x + Math.cos(a) * far, ty: old.y + Math.sin(a) * far,
+      r: Math.max(1.5, old.r * random(0.05, 0.1)), end: 0.2, color, to: color, start: now, time: 350 });
+  }
+  const spot = findSpot(2000, old) || findSpot(2000);
+  if (spot) addCircle(spot);
+}
+
+// Крупные круги ненадолго притягивают мелкие и отпускают
+let clock = 0;                                  // время симуляции, с
+const HUGE = 150;                               // огромные: диаметр от 300px
+function attract() {
+  clock += 1 / 60;
+  const alive = new Set(circles);
+  const busy = new Set();
+  for (const a of circles) if (a.pulls) {
+    a.pulls = a.pulls.filter(l => clock <= l.until && alive.has(l.t));
+    for (const l of a.pulls) busy.add(l.t);
+  }
+  for (const a of circles) {
+    if (a.r < 3 * minR || a.pulls?.length) continue;
+    // чем крупнее притягивающий, тем меньше пауза
+    const wait = Math.max(0.5, Math.min(8, 80 / a.r)) * random(0.7, 1.3);
+    if (a.next === undefined) a.next = clock + wait;
+    if (clock < a.next) continue;
+    const huge = a.r >= HUGE;
+    // огромный тянет сразу несколько малых: от 3 (300px) до 10 (500px и больше)
+    const count = huge ? Math.round(3 + 7 * Math.min(1, (a.r - HUGE) / 100)) : 1;
+    const targets = circles
+      .filter(b => !busy.has(b) && b.r <= (huge ? Math.min(30, a.r / 4) : a.r / 2)
+        && Math.hypot(a.x - b.x, a.y - b.y) - a.r - b.r < (huge ? 3 : 2) * gap(a.r, b.r))
+      .map(b => ({ b, key: -Math.log(Math.random()) * b.r * b.r }))   // мелкие чаще
+      .sort((p, q) => p.key - q.key)
+      .slice(0, count);
+    a.pulls = targets.map(({ b }) => {
+      const start = clock + (huge ? random(0, 0.1) : 0);              // разброс по времени
+      busy.add(b);
+      return { t: b, start, until: start + (huge ? 1 : 0.5), slow: huge };
+    });
+    const last = a.pulls.reduce((m, l) => Math.max(m, l.until), clock);
+    // чем крупнее притянутые, тем дольше отдых
+    a.next = last + wait + (targets[0]?.b.r || 0) / 10;
+  }
+}
+
+// Доля «малости»: 1 у самых мелких, 0 начиная с радиуса 30 (длина шлейфа)
+const smallness = c => Math.max(0, Math.min(1, (30 - c.r) / 25));
+
+// Желе: деформация пружинит вслед за скоростью и колеблется после остановки.
+// Мелкие круги мнутся сильно, крупные почти не гнутся.
+function wobble(c) {
+  const soft = Math.max(0, Math.min(1, (60 - c.r) / 55));
+  const amount = Math.min(0.02 + 0.3 * soft, Math.hypot(c.vx, c.vy) * (0.01 + 0.3 * soft * soft));
+  const angle = 2 * Math.atan2(c.vy, c.vx);     // двойной угол: вытяжение симметрично
+  c.qx = c.qx || 0; c.qy = c.qy || 0;
+  c.wx = ((c.wx || 0) + (amount * Math.cos(angle) - c.qx) * 0.18) * 0.84;
+  c.wy = ((c.wy || 0) + (amount * Math.sin(angle) - c.qy) * 0.18) * 0.84;
+  c.qx += c.wx;
+  c.qy += c.wy;
+}
+
+// Волны по краю кругов (диаметром от 60px).
+// src – радиус круга-источника, от него зависят высота и длина волны.
+const SPEED = 0.15;                              // скорость одиночного гребня, px в мс
+const BIG = 80;                                  // крупные: диаметр от 160px
+const SOURCE = 1000, FREQ = 1.5;                 // источник колеблется 1 с с частотой 1.5 Гц
+const life = c => c.r >= BIG ? Math.min(5000, c.r * 25)
+  : Math.max(300, Math.PI * c.r / 2 / SPEED);    // одиночный гребень: четверть окружности
+
+function ripple(c, angle, src) {
+  if (calm.matches || c.r < 30) return;
+  const now = performance.now();
+  c.waves = (c.waves || []).filter(w => now - w.start < life(c));
+  const last = c.waves[c.waves.length - 1];
+  if (c.waves.length >= 8 || (last && now - last.start < 150)) return;
+  c.waves.push({ angle, src: Math.min(src, c.r / 2), start: now });
+}
+
+// Крупный круг: плавная вмятина, затем затухающие колебания, бегущие в обе стороны
+function bigWave(c, w, a, age) {
+  const x = Math.abs(Math.atan2(Math.sin(a - w.angle), Math.cos(a - w.angle))) * c.r;
+  const length = Math.max(80, Math.min(240, 6 * w.src));   // расстояние между гребнями
+  const tau = age - x / (length * FREQ / 1000);            // когда эта фаза вышла из источника
+  if (tau < 0 || tau > SOURCE) return 0;
+  const height = Math.max(4, Math.min(0.7 * w.src, 0.15 * c.r));
+  const rise = Math.min(1, tau / 350), smooth = rise * rise * (3 - 2 * rise);   // плавный фронт
+  return -height * smooth * Math.sin(2 * Math.PI * FREQ * tau / 1000)
+    * (1 - tau / SOURCE) ** 2 * (1 - age / life(c));
+}
+
+// Контур круга с суммой всех волн
+function wavyPath(c, now) {
+  const waves = c.waves.filter(w => now - w.start < life(c));
+  const n = Math.min(600, Math.max(72, Math.round(2 * c.r)));
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const a = i / n * 2 * Math.PI;
+    let r = c.r;
+    for (const w of waves) {
+      if (c.r >= BIG) { r += bigWave(c, w, a, Math.max(0, now - w.start)); continue; }
+      const t = Math.max(0, (now - w.start) / life(c));
+      const height = w.src / 2 * (1 - t) * Math.min(1, t * 6);
+      for (const side of [-1, 1]) {
+        const centre = w.angle + side * t * Math.PI / 2;
+        const x = Math.atan2(Math.sin(a - centre), Math.cos(a - centre)) * c.r;
+        if (Math.abs(x) < w.src) r += height * (1 + Math.cos(Math.PI * x / w.src)) / 2;
+      }
+    }
+    ctx.lineTo(c.x + Math.cos(a) * r, c.y + Math.sin(a) * r);
+  }
+  ctx.closePath();
+}
+
+// Цветные волны внутри крупного круга, поглотившего мелкий
+const TINT = 2200;
+function drawTint(c, now) {
+  const t = (now - c.tint.start) / TINT;
+  if (t < 0 || t >= 1) return;
+  ctx.save();
+  ctx.clip();
+  ctx.strokeStyle = c.tint.color;
+  ctx.lineWidth = c.r * 0.12;
+  const x = c.x + Math.cos(c.tint.angle) * c.r, y = c.y + Math.sin(c.tint.angle) * c.r;
+  for (let k = 0; k < 3; k++) {
+    const radius = c.r * (2.4 * t - 0.3 * k);
+    if (radius <= 0) continue;
+    ctx.globalAlpha = 0.8 * (1 - t) * (1 - k / 4);
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, 2 * Math.PI);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// Физика: каждая пара стремится к своему минимальному расстоянию
+function step() {
+  attract();
+  for (const c of circles) {
+    const v = Math.hypot(c.vx, c.vy);
+    const k = (1 - 0.1 * Math.min(1, 8 / c.r)) * Math.min(1, 18 / (v || 1));   // крупные дольше катятся
+    c.vx *= k;
+    c.vy *= k;
+    c.x += c.vx;
+    c.y += c.vy;
+    if (!c.trail) c.trail = [];
+    c.trail.push([c.x, c.y]);
+    while (c.trail.length > Math.round(30 * smallness(c))) c.trail.shift();
+    wobble(c);
+  }
+  for (const c of circles) { c.wasTight = c.tight; c.tight = false; }
+  circles.sort((a, b) => (a.x - a.r) - (b.x - b.r));
+  for (let i = 0; i < circles.length; i++) {
+    const a = circles[i];
+    for (let j = i + 1; j < circles.length; j++) {
+      const b = circles[j];
+      if (b.x - b.r > a.x + a.r + gap(a.r, maxR) + RANGE) break;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      // у притягиваемой пары зазор временно равен четверти, после отпускания сразу прежний
+      const own = a.pulls?.find(l => l.t === b && clock >= l.start);
+      const link = own || b.pulls?.find(l => l.t === a && clock >= l.start);
+      // у огромных зазор сокращается постепенно за секунду, у остальных сразу
+      const scale = !link ? 1 : link.slow ? 1 - 0.75 * Math.min(1, clock - link.start) : 0.25;
+      const space = gap(a.r, b.r) * scale;
+      const want = a.r + b.r + space;
+      if (Math.abs(dy) > want + RANGE) continue;
+      const d = Math.hypot(dx, dy) || 0.01, diff = d - want;
+      if (diff >= RANGE) continue;
+      const nx = dx / d, ny = dy / d, ma = mobility(a), mb = mobility(b);
+      // ближе зазора – отталкивание, дальше – притяжение, слабеющее с расстоянием
+      // зажатый круг не притягивается, иначе дальние соседи вдавливают ближних
+      if (diff < -0.5) a.tight = b.tight = true;
+      const pull = a.wasTight || b.wasTight ? 0 : diff * (1 - diff / RANGE) * 0.0015;
+      const f = link ? 0 : diff < 0 ? diff * 0.06 : pull;
+      if (link) {
+        // медленно движется только малый круг, крупный его приближение не ощущает
+        const small = own ? b : a, dir = small === b ? -1 : 1;
+        const v = dir * diff * (diff < 0 ? 0.02 : 0.004) * mobility(small);
+        small.vx += nx * v;
+        small.vy += ny * v;
+      }
+      const near = diff < 10 ? 0.03 : 0;               // увлечение соседа (студень)
+      const fx = nx * f + (b.vx - a.vx) * near, fy = ny * f + (b.vy - a.vy) * near;
+      a.vx += fx * ma; a.vy += fy * ma;
+      b.vx -= fx * mb; b.vy -= fy * mb;
+      // запас в половину зазора: коснуться можно лишь мельком, на скорости
+      const over = a.r + b.r + space * 0.5 - d;
+      if (over > 0) {
+        if (Math.hypot(b.vx - a.vx, b.vy - a.vy) > 0.6) {
+          ripple(a, Math.atan2(ny, nx), b.r);
+          ripple(b, Math.atan2(-ny, -nx), a.r);
+        }
+        const wa = ma / (ma + mb), wb = 1 - wa, part = d < a.r + b.r ? 1 : 0.2;
+        a.x -= nx * over * wa * part; a.y -= ny * over * wa * part;
+        b.x += nx * over * wb * part; b.y += ny * over * wb * part;
+      }
+    }
+  }
+  for (const c of circles) {
+    if (c.x < c.r || c.x > W - c.r) { c.x = Math.max(c.r, Math.min(W - c.r, c.x)); c.vx = 0; }
+    if (c.y < c.r || c.y > H - c.r) { c.y = Math.max(c.r, Math.min(H - c.r, c.y)); c.vy = 0; }
+  }
+}
+
+// Размытый круг: blur от 0 (чёткий) до 1 (сильно размытый)
+function soft(x, y, r, blur, c, alpha) {
+  const paint = a => `hsl(${c.h} ${c.s}% ${c.l}% / ${a})`;
+  const outer = r * (1 + blur);
+  const g = ctx.createRadialGradient(x, y, r * (1 - blur), x, y, outer);
+  g.addColorStop(0, paint(alpha));
+  g.addColorStop(0.5, paint(alpha / 2));
+  g.addColorStop(1, paint(0));
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(x, y, outer, 0, 2 * Math.PI);
+  ctx.fill();
+}
+
+// Цвет на пути от a к b (t от 0 до 1) по кругу художника
+function blend(a, b, t) {
+  const ha = convert(a.h, SCREEN, PAINT), hb = convert(b.h, SCREEN, PAINT);
+  const h = convert((ha + (((hb - ha + 540) % 360) - 180) * t + 360) % 360, PAINT, SCREEN);
+  return css({ h, s: a.s + (b.s - a.s) * t, l: a.l + (b.l - a.l) * t });
+}
+
+function disc(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, 2 * Math.PI);
+  ctx.fill();
+}
+
+// Вогнутая перемычка между двумя каплями; v – её толщина
+function bridge(a, b, v) {
+  const d = Math.hypot(b.x - a.x, b.y - a.y);
+  if (d <= Math.abs(a.r - b.r) + 0.5) return;
+  const overlap = (r1, r2) => d < r1 + r2
+    ? Math.acos(Math.max(-1, Math.min(1, (r1 * r1 + d * d - r2 * r2) / (2 * r1 * d)))) : 0;
+  const u1 = overlap(a.r, b.r), u2 = overlap(b.r, a.r);
+  const base = Math.atan2(b.y - a.y, b.x - a.x), spread = Math.acos((a.r - b.r) / d);
+  const s1 = u1 + (spread - u1) * v, s2 = u2 + (Math.PI - u2 - spread) * v;
+  const at = (c, ang, len) => [c.x + Math.cos(ang) * len, c.y + Math.sin(ang) * len];
+  const a1 = base + s1, a2 = base - s1, a3 = base + Math.PI - s2, a4 = base - Math.PI + s2;
+  const p1 = at(a, a1, a.r), p2 = at(a, a2, a.r), p3 = at(b, a3, b.r), p4 = at(b, a4, b.r);
+  const total = a.r + b.r;
+  const h = Math.min(v * 2.4, Math.hypot(p1[0] - p3[0], p1[1] - p3[1]) / total) * Math.min(1, 2 * d / total);
+  const c = (pt, ang, r) => [pt[0] + Math.cos(ang) * r * h, pt[1] + Math.sin(ang) * r * h];
+  ctx.beginPath();
+  ctx.moveTo(...p1);
+  ctx.bezierCurveTo(...c(p1, a1 - Math.PI / 2, a.r), ...c(p3, a3 + Math.PI / 2, b.r), ...p3);
+  ctx.lineTo(...p4);
+  ctx.bezierCurveTo(...c(p4, a4 - Math.PI / 2, b.r), ...c(p2, a2 + Math.PI / 2, a.r), ...p2);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// Две капли тянутся друг к другу и стекаются в новый круг
+const DROP = 450;
+function drawDrop(e, now) {
+  const t = calm.matches ? 1 : Math.max(0, Math.min(1, (now - e.start) / DROP));
+  const p = t * t * (3 - 2 * t), goal = e.goal;
+  const [a, b] = e.from.map(c => ({
+    x: c.x + (goal.x - c.x) * p, y: c.y + (goal.y - c.y) * p,
+    r: c.r + (goal.r - c.r) * p * p, color: blend(c, goal, p)
+  }));
+  if (Math.hypot(b.x - a.x, b.y - a.y) > 0.5) {
+    const g = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+    g.addColorStop(0, a.color);
+    g.addColorStop(1, b.color);
+    ctx.fillStyle = g;
+  } else ctx.fillStyle = css(goal);
+  disc(a.x, a.y, a.r);
+  disc(b.x, b.y, b.r);
+  bridge(a, b, 0.2 + 0.35 * Math.min(1, t * 3));
+}
+
+function draw(now) {
+  ctx.clearRect(0, 0, W, H);
+  // пятна от уничтоженных кругов – под всеми остальными
+  effects = effects.filter(e => now - e.start < e.time);
+  for (const e of effects) if (e.stain) {
+    const t = Math.max(0, (now - e.start) / e.time);
+    soft(e.x, e.y, e.r * (1 + 0.3 * t), 0.2 + 0.8 * t, e.color, 0.6 * (1 - t));
+  }
+  for (const c of circles) {
+    const age = Math.max(0, now - c.born);
+    if (c.merged && !calm.matches && age < DROP) continue;   // пока рисуются капли
+    const t = calm.matches || c.merged ? 1 : Math.min(1, age / 1200);
+    if (!c.merged && t < 1) {                  // проявление из размытого пятна
+      soft(c.x, c.y, c.r, 1 - t, c, 0.15 + 0.85 * t);
+      continue;
+    }
+    const r = c.r;
+    const tail = c.trail || [];
+    if (!calm.matches && tail.length > 1) {            // шлейф сужается к хвосту
+      const left = [], right = [];
+      tail.forEach(([x, y], i) => {
+        const [px, py] = tail[Math.max(0, i - 1)], [nx, ny] = tail[Math.min(tail.length - 1, i + 1)];
+        const len = Math.hypot(nx - px, ny - py) || 1, w = r * i / (tail.length - 1);
+        const ox = -(ny - py) / len * w, oy = (nx - px) / len * w;
+        left.push([x + ox, y + oy]);
+        right.unshift([x - ox, y - oy]);
+      });
+      ctx.fillStyle = `hsl(${c.h} ${c.s}% ${c.l}% / 0.35)`;
+      ctx.beginPath();
+      [...left, ...right].forEach(([x, y]) => ctx.lineTo(x, y));
+      ctx.fill();
+    }
+    const stretch = calm.matches ? 0 : Math.min(0.4, Math.hypot(c.qx || 0, c.qy || 0));
+    ctx.fillStyle = css(c);
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, r * (1 + stretch), r / (1 + stretch), Math.atan2(c.qy || 0, c.qx || 0) / 2, 0, 2 * Math.PI);
+    if (c.waves?.some(w => now - w.start < life(c))) wavyPath(c, now);
+    ctx.fill();
+    if (c.tint) drawTint(c, now);
+  }
+  for (const e of effects) {
+    if (e.stain) continue;
+    if (e.from) { if (circles.includes(e.goal)) drawDrop(e, now); continue; }
+    const t = Math.max(0, (now - e.start) / e.time);
+    ctx.beginPath();
+    ctx.arc(e.x + (e.tx - e.x) * t, e.y + (e.ty - e.y) * t, e.r * (1 - (1 - e.end) * t), 0, 2 * Math.PI);
+    ctx.globalAlpha = 1 - t;
+    ctx.fillStyle = e.color;
+    ctx.fill();
+    ctx.globalAlpha = t * (1 - t);
+    ctx.fillStyle = e.to;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+let last = performance.now(), lag = 0;
+function frame(now) {
+  lag = Math.min(lag + now - last, 100);
+  last = now;
+  for (; lag >= 16; lag -= 16) step();
+  draw(now);
+  requestAnimationFrame(frame);
+}
+
+function hover(e) {
+  pointer = { x: e.clientX, y: e.clientY };
+  const hit = circles.find(c => Math.hypot(c.x - pointer.x, c.y - pointer.y) <= c.r);
+  if (hit) pop(hit);
+}
+canvas.addEventListener('pointermove', hover);
+canvas.addEventListener('pointerdown', hover);
+canvas.addEventListener('pointerleave', () => pointer = null);
+canvas.addEventListener('pointerup', e => { if (e.pointerType === 'touch') pointer = null; });
+
+addEventListener('resize', () => {
+  measure();
+  circles = circles.filter(c => c.r <= maxR && c.x + c.r <= W && c.y + c.r <= H);
+});
+
+// 6 новых кругов в секунду
+setInterval(() => {
+  if (document.hidden) return;
+  const spot = findSpot(2000);
+  if (spot) addCircle(spot);
+}, 167);
+
+measure();
+scheduleMerge();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
