@@ -106,24 +106,33 @@ const farness = (a, b) => Math.max(0, Math.min(1,
 const flowing = c => c.merged && performance.now() - c.born < 450;
 
 function pickPair(list = circles) {
-  const pairs = [];
-  for (let i = 0; i < list.length; i++)
-    for (let j = i + 1; j < list.length; j++) {
-      const a = list[i], b = list[j];
-      if (close(a, b) && !flowing(a) && !flowing(b) && !(a.fly > clock) && !(b.fly > clock)) pairs.push({ a, b, key: -Math.log(Math.random()) / (1.05 - farness(a, b)) });
+  // круги по левому краю: дальше зоны зазора соседей можно не проверять
+  const order = list.map((c, i) => i).sort((i, j) => (list[i].x - list[i].r) - (list[j].x - list[j].r));
+  const near = [];
+  for (let m = 0; m < order.length; m++) {
+    const a = list[order[m]], edge = a.x + a.r + gap(a.r, maxR) + 0.5;
+    for (let n = m + 1; n < order.length; n++) {
+      const b = list[order[n]];
+      if (b.x - b.r > edge) break;
+      if (close(a, b)) near.push(order[m] < order[n] ? [order[m], order[n]] : [order[n], order[m]]);
     }
+  }
+  const pairs = [];
+  for (const [i, j] of near.sort((p, q) => p[0] - q[0] || p[1] - q[1])) {
+    const a = list[i], b = list[j];
+    if (!flowing(a) && !flowing(b) && !(a.fly > clock) && !(b.fly > clock))
+      pairs.push({ a, b, key: -Math.log(Math.random()) / (1.05 - farness(a, b)) });
+  }
   pairs.sort((p, q) => p.key - q.key);
   const found = pairs.find(p => mergedSpot(p.a, p.b));
   return found ? [found.a, found.b] : null;
 }
 
-// Толчок соседям от слияния или уничтожения
-
 // Пауза перед слиянием: от 0.2 с при касании до 2 с на границе
 const mergeDelay = (a, b) => 200 + 1800 * farness(a, b);
 
 // Выбранная пара прижимается всю задержку, затем сливается
-let squeeze = null;                              // { a, b, until }
+let squeeze = null;                              // { a, b, start, until }
 const spinOf = r => 0.4 / r;                     // рад за кадр, обратно пропорционально диаметру большего
 let rushed = null;                               // вторая, ускоренная пара после силовой окружности
 const busyIn = (q, c) => q && (q.a === c || q.b === c);
@@ -197,9 +206,9 @@ function pop(old) {
   if (spot) addCircle(spot);
 }
 
-// Крупные круги ненадолго притягивают мелкие и отпускают
+// Крупные круги притягивают мелкие на короткое время и отпускают
 let clock = 0;                                  // время симуляции, с
-const HUGE = 50;                               // огромные: диаметр от 300px
+const HUGE = 50;                               // огромные: диаметр от 100px
 function attract() {
   clock += 1 / 60;
   const alive = new Set(circles);
@@ -276,18 +285,12 @@ function wobble(c) {
   c.qy += c.wy;
 }
 
-// Волны по краю кругов диаметром от 60px.
-// Чем крупнее воздействующий круг, тем длиннее волна, ниже частота и дольше она живёт.
-const BIG = 80;                                  // крупные: диаметр от 160px
-// strength – близость: 1 при касании, 0.5 на половине зазора; src – радиус воздействующего круга
+// Волны по краю. Тип зависит от отношения радиуса круга к радиусу источника:
+// 1 (меньше 1) – колебание вдоль оси; 2 (до 3) – ось колебания вращается;
+// 3 (до 10) и 4 (от 10) – волновой пакет, бегущий по краю
 const alive = (w, now) => now - w.start < w.life;
-
-// Волны – только если круг в 10 и более раз крупнее воздействующего, иначе он жмякается
-// Деформации от взаимодействия. Тип зависит от отношения круга c к источнику:
-// 1 – меньше (колебание по оси), 2 – чуть больше (ось вращается),
-// 3 – в несколько раз (один гребень), 4 – в 10 раз и более (три гребня)
 const typeOf = k => k < 1 ? 1 : k < 3 ? 2 : k < 10 ? 3 : 4;
-// все 4 типа делят поровну половину зазора с минимальным кругом
+// амплитуда типов 1 и 2 – четверть от половины зазора с минимальным кругом
 const share = c => gap(c.r, minR) / 2 / 4;
 const sizeT = r => Math.max(0, Math.min(1, Math.log(r / 5) / Math.log(20)));
 const freq = r => 20 * 0.05 ** sizeT(r);
@@ -296,9 +299,9 @@ function addWave(c, type, src, angle, o = {}) {
   if (calm.matches) return;
   const now = performance.now();
   const size = type === 1 ? c.r : src;           // от кого зависит частота
-  const f = o.f || freq(size) / [0, 2, 2, 2, 2][type];     // по типам: 1, 2, 3, 4
+  const f = freq(size) / 2;
   const w = { type, phi: angle, start: now, f, amp: share(c), omega: o.omega || 0, rs: src, crest: false, hit: 0,
-    length: 2 * src, life: 1000 + 2000 * sizeT(src), ...o.extra };
+    life: 1000 + 2000 * sizeT(src), ...o.extra };
   if (type > 2) {
     // скорость огибающей – от диаметра круга с волной, срок жизни – от диаметра малого (10px – 1с, 100px – 4с)
     w.speed = Math.PI * (c.r / 4 + 37.5) / 2;    // px/с
@@ -311,7 +314,7 @@ function addWave(c, type, src, angle, o = {}) {
 }
 
 // src – круг или источник {r, x, y, vx, vy}; angle – направление от c на источник
-function ripple(c, angle, src, f) {
+function ripple(c, angle, src) {
   const type = typeOf(c.r / src.r);
   let omega = 0;
   if (type === 2) {                              // вращение по касательной скорости источника
@@ -320,7 +323,7 @@ function ripple(c, angle, src, f) {
     omega = Math.sign(side || 1) * Math.min(0.012, Math.hypot(vx, vy) * 60 / 1000 / c.r + 0.002);
   }
   const hit = src.hit ?? Math.hypot((src.vx || 0) - c.vx, (src.vy || 0) - c.vy);
-  addWave(c, type, src.r, angle, { f, omega, extra: { hit } });  // omega – рад/мс
+  addWave(c, type, src.r, angle, { omega, extra: { hit } });     // omega – рад/мс
 }
 
 // Типы 3 и 4: волновой пакет. Огибающая идёт от точки удара до противоположной,
@@ -383,11 +386,6 @@ function applyEvents() {
   events = events.filter(e => e.r < e.reach);
 }
 
-// Единая форма волны для края и цвета: от -1 до 1, плавная в начале и в конце
-
-// Смещение края: вмятина, а за ней гребень, бегущие в обе стороны
-
-// Контур круга с суммой всех волн
 // Колебание после слияния: от 1 (вытянут вдоль оси) до -1 (поперёк), затухает за 3 с
 const MERGE = 3000;
 function mergeSwing(c, now) {
@@ -426,7 +424,6 @@ function wavyPath(c, now) {
   ctx.closePath();
 }
 
-// Цветные волны: по одной на каждый гребень края, яркость повторяет его высоту
 // Точки цветной волны вдоль края: где на самом деле лежит поверхность и как ярка краска.
 // Яркие места – только гребни той же волны, что и на краю
 function tintStops(c, w, age) {
@@ -439,7 +436,7 @@ function tintStops(c, w, age) {
     const r = (c.r + w.rs / 2 * (1 - age / w.life) * wave) * (c.keep || 1);
     const dist = Math.sqrt(c.r * c.r + r * r - 2 * c.r * r * Math.cos(angle));
     const last = stops.length ? stops[stops.length - 1].dist : 0;
-    stops.push({ angle, r, dist: Math.max(last, dist), alpha: 0.9 * Math.max(0, wave) * (1 - age / w.life) });
+    stops.push({ dist: Math.max(last, dist), alpha: 0.9 * Math.max(0, wave) * (1 - age / w.life) });
   }
   return stops;
 }
@@ -511,7 +508,7 @@ function applyPress() {
 // Волна возникает только при отталкивании: когда пара из зоны зазора начала расходиться.
 // Сближение само по себе волн не даёт. Сила зависит от того, как близко они сошлись.
 function bounce(a, b, edge, nx, ny) {
-  const g = gap(a.r, b.r), hits = a.hits || (a.hits = new Set());
+  const g = gap(a.r, b.r), hits = a.hits || (a.hits = new WeakSet());
   if (edge > 0.7 * g) return hits.delete(b);
   if (edge > 0.5 * g + 0.5 || hits.has(b)) return;
   hits.add(b);
@@ -602,12 +599,6 @@ function between(a, b, t) {
   const ha = convert(a.h, SCREEN, PAINT), hb = convert(b.h, SCREEN, PAINT);
   const h = convert((ha + (((hb - ha + 540) % 360) - 180) * t + 360) % 360, PAINT, SCREEN);
   return { h, s: a.s + (b.s - a.s) * t, l: a.l + (b.l - a.l) * t };
-}
-
-function disc(x, y, r) {
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, 2 * Math.PI);
-  ctx.fill();
 }
 
 // Шлейф по пройденному пути: начинается в центре и сужается по длине пути
