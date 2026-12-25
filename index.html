@@ -167,7 +167,7 @@ function merge(a, b) {
   if (absorbs(big, little)) return absorb(big, little);
   const color = mixColor(a, b);
   circles = circles.filter(c => c !== a && c !== b);
-  emit(spot.x, spot.y, forceOf(spot.r));
+  emit(spot.x, spot.y, forceOf(spot.r), null, spot.r);
   addCircle(spot, color, true);
   const goal = circles[circles.length - 1];
   events[events.length - 1].seen.add(goal);
@@ -185,7 +185,7 @@ function merge(a, b) {
 function pop(old) {
   circles = circles.filter(c => c !== old);
   const now = performance.now(), color = css(old);
-  emit(old.x, old.y, forceOf(old.r));
+  emit(old.x, old.y, forceOf(old.r), null, old.r);
   effects.push({ stain: true, x: old.x, y: old.y, r: old.r, color: old, start: now, time: 1800 });
   if (!calm.matches) for (let i = 0; i < 10; i++) {
     const a = (i + random(0, 0.8)) * Math.PI / 5, far = old.r * random(1.1, 1.7);
@@ -358,21 +358,21 @@ function offset(c, w, a, age) {
 // force от 0 (минимальный круг: достаёт лишь соседей) до 1 (максимальный: весь экран)
 let events = [];
 const forceOf = r => Math.max(0, Math.min(1, (r - minR) / (maxR - minR)));
-function emit(x, y, force, skip) {
-  events.push({ x, y, force, start: clock, born: performance.now(), r: 10,
+function emit(x, y, force, skip, r0 = 10) {   // r0 – радиус источника
+  events.push({ x, y, force, start: clock, born: performance.now(), r: r0, r0,
     reach: 20 + force * (Math.max(W, H) - 20),   // чем больше сила, тем дольше живёт
     speed: 100 + 400 * force, seen: new Set(skip ? [skip] : []) });
 }
 function applyEvents() {
   for (const e of events) {
-    e.r = 10 + e.speed * (clock - e.start);
+    e.r = e.r0 + e.speed * (clock - e.start);
     for (const c of circles) {
       if (e.seen.has(c) || c.born > e.born) continue;
       const dx = c.x - e.x, dy = c.y - e.y, d = Math.hypot(dx, dy) || 1;
       if (d - c.r > Math.min(e.r, e.reach)) continue;
       e.seen.add(c);
       c.rush = clock + 1;                        // секунду сливается в 10 раз быстрее
-      const size = Math.max(10, d - c.r);        // радиус окружности в момент касания
+      const size = Math.max(e.r0, d - c.r);        // радиус окружности в момент касания
       // импульс тем выше, чем меньше окружность и больше сила
       const v = Math.min(25, (1.5 + 60 * e.force) * 20 / (10 + size)) * Math.min(1.5, 6 / c.r);
       ripple(c, Math.atan2(-dy, -dx), { r: size, hit: v });
@@ -488,7 +488,7 @@ function absorb(big, small) {
   Object.assign(big, color, { r });
   if (excess > 0.5) fountain(big, angle, excess);
   // окружность из точки слияния, сила – как при уничтожении малого круга
-  emit(big.x + Math.cos(angle) * big.r, big.y + Math.sin(angle) * big.r, forceOf(small.r), big);
+  emit(big.x + Math.cos(angle) * big.r, big.y + Math.sin(angle) * big.r, forceOf(small.r), big, small.r);
   const wave = addWave(big, type, small.r, angle,
     { extra: { crest: true, hit: Math.min(25, (1.5 + 60 * forceOf(big.r)) * 20 / (10 + small.r)) } });
   if (!wave) return;
