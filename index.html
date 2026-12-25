@@ -79,7 +79,10 @@ function mixColor(a, b) {
 // Место объединённого круга: соседей он может потеснить, но не накрыть
 function mergedSpot(a, b) {
   const r = Math.hypot(a.r, b.r);
-  if (r > maxR) return null;
+  if (r > maxR) {                                // переполнение: излишек уйдёт фонтаном
+    const [large, tiny] = a.r > b.r ? [a, b] : [b, a];
+    return large.r >= 10 * tiny.r ? { x: large.x, y: large.y, r: maxR } : null;
+  }
   const [big, little] = a.r > b.r ? [a, b] : [b, a];
   if (absorbs(big, little)) return { x: big.x, y: big.y, r };
   const t = b.r * b.r / (r * r);
@@ -102,12 +105,12 @@ const farness = (a, b) => Math.max(0, Math.min(1,
 
 const flowing = c => c.merged && performance.now() - c.born < 450;
 
-function pickPair() {
+function pickPair(list = circles) {
   const pairs = [];
-  for (let i = 0; i < circles.length; i++)
-    for (let j = i + 1; j < circles.length; j++) {
-      const a = circles[i], b = circles[j];
-      if (close(a, b) && !flowing(a) && !flowing(b)) pairs.push({ a, b, key: -Math.log(Math.random()) / (1.05 - farness(a, b)) });
+  for (let i = 0; i < list.length; i++)
+    for (let j = i + 1; j < list.length; j++) {
+      const a = list[i], b = list[j];
+      if (close(a, b) && !flowing(a) && !flowing(b) && !(a.fly > clock) && !(b.fly > clock)) pairs.push({ a, b, key: -Math.log(Math.random()) / (1.05 - farness(a, b)) });
     }
   pairs.sort((p, q) => p.key - q.key);
   const found = pairs.find(p => mergedSpot(p.a, p.b));
@@ -122,14 +125,24 @@ const mergeDelay = (a, b) => 200 + 1800 * farness(a, b);
 // Выбранная пара прижимается всю задержку, затем сливается
 let squeeze = null;                              // { a, b, until }
 const spinOf = r => 0.4 / r;                     // рад за кадр, обратно пропорционально диаметру большего
+let rushed = null;                               // вторая, ускоренная пара после силовой окружности
+const busyIn = (q, c) => q && (q.a === c || q.b === c);
+const paired = (q, a, b) => busyIn(q, a) && busyIn(q, b);
 function applySqueeze() {
-  if (!squeeze) return;
-  const { a, b, start, until } = squeeze;
+  if (squeeze && press1(squeeze)) { squeeze = null; scheduleMerge(); }
+  if (rushed && press1(rushed)) rushed = null;
+  if (!rushed) {
+    const hit = circles.filter(c => c.rush > clock && !busyIn(squeeze, c));
+    const pair = hit.length > 1 && pickPair(hit);
+    if (pair) rushed = { a: pair[0], b: pair[1], start: clock, until: clock + mergeDelay(...pair) / 10000 };
+  }
+}
+// Прижимает пару; true – пора выбирать следующую
+function press1({ a, b, start, until }) {
   const present = circles.includes(a) && circles.includes(b);
   if (!present || clock >= until) {              // сливаем и сразу выбираем следующую пару
-    squeeze = null;
     if (present) merge(a, b);
-    return scheduleMerge();
+    return true;
   }
   const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
   const left = Math.max(1, Math.round((start + 0.25 * (until - start) - clock) * 60));
@@ -142,7 +155,7 @@ function applySqueeze() {
 }
 
 function scheduleMerge() {
-  const pair = pickPair();
+  const pair = pickPair(rushed ? circles.filter(c => !busyIn(rushed, c)) : circles);
   if (!pair) return setTimeout(scheduleMerge, 200);
   const [a, b] = pair;
   squeeze = { a, b, start: clock, until: clock + mergeDelay(a, b) / 1000 };
@@ -197,7 +210,7 @@ function attract() {
   }
   const edge = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) - a.r - b.r;
   const pick = (a, fits, count) => circles
-    .filter(b => !busy.has(b) && fits(b))
+    .filter(b => !busy.has(b) && !(b.fly > clock) && fits(b))
     .map(b => ({ b, key: -Math.log(Math.random()) * b.r * b.r }))   // мелкие чаще
     .sort((p, q) => p.key - q.key)
     .slice(0, count)
@@ -358,6 +371,7 @@ function applyEvents() {
       const dx = c.x - e.x, dy = c.y - e.y, d = Math.hypot(dx, dy) || 1;
       if (d - c.r > Math.min(e.r, e.reach)) continue;
       e.seen.add(c);
+      c.rush = clock + 1;                        // секунду сливается в 10 раз быстрее
       const size = Math.max(10, d - c.r);        // радиус окружности в момент касания
       // импульс тем выше, чем меньше окружность и больше сила
       const v = Math.min(25, (1.5 + 60 * e.force) * 20 / (10 + size)) * Math.min(1.5, 6 / c.r);
@@ -450,13 +464,29 @@ function shown(c, now) {
 
 // Крупный круг не заменяется новым, а сразу вбирает малый и растёт
 const absorbs = (big, small) => big.r > 3 * small.r;    // разница не более 3 раз – новый круг, иначе растёт большой
+// Фонтан: излишек площади вылетает разноцветными кругами минимального размера
+function fountain(big, angle, excess) {
+  const count = Math.max(1, Math.min(60, Math.round(excess / (minR * minR))));
+  for (let i = 0; i < count; i++) {
+    const a = angle + random(-0.5, 0.5), dist = big.r + minR + 3 + random(0, 20), speed = random(11, 18);
+    addCircle({ x: big.x + Math.cos(a) * dist, y: big.y + Math.sin(a) * dist, r: minR }, undefined, true);
+    const c = circles[circles.length - 1];
+    c.vx = Math.cos(a) * speed;
+    c.vy = Math.sin(a) * speed;
+    c.fly = clock + 1.5;                         // в полёте почти не тормозит и ни с кем не связан
+  }
+}
+
 function absorb(big, small) {
   // границы типов волн – те же, что при столкновении
   const now = performance.now(), type = typeOf(big.r / small.r);       // здесь всегда 3 или 4
   const angle = Math.atan2(small.y - big.y, small.x - big.x);
   const color = mixColor(big, small), base = shown(big, now);
   circles = circles.filter(c => c !== small);
-  Object.assign(big, color, { r: Math.hypot(big.r, small.r) });
+  const r = Math.min(maxR, Math.hypot(big.r, small.r));
+  const excess = big.r * big.r + small.r * small.r - r * r;
+  Object.assign(big, color, { r });
+  if (excess > 0.5) fountain(big, angle, excess);
   // окружность из точки слияния, сила – как при уничтожении малого круга
   emit(big.x + Math.cos(angle) * big.r, big.y + Math.sin(angle) * big.r, forceOf(small.r), big);
   const wave = addWave(big, type, small.r, angle,
@@ -498,7 +528,7 @@ function step() {
   applySqueeze();
   for (const c of circles) {
     const v = Math.hypot(c.vx, c.vy);
-    const k = (1 - 0.1 * Math.min(1, 8 / c.r)) * Math.min(1, 18 / (v || 1));   // крупные дольше катятся
+    const k = (c.fly > clock ? 0.985 : 1 - 0.1 * Math.min(1, 8 / c.r)) * Math.min(1, 18 / (v || 1));   // крупные дольше катятся
     c.vx *= k;
     c.vy *= k;
     c.x += c.vx;
@@ -515,6 +545,7 @@ function step() {
     for (let j = i + 1; j < circles.length; j++) {
       const b = circles[j];
       if (b.x - b.r > a.x + a.r + gap(a.r, maxR) + RANGE) break;
+      if (a.fly > clock || b.fly > clock) continue;
       const dx = b.x - a.x, dy = b.y - a.y;
       // у притягиваемой пары зазор временно равен четверти, после отпускания сразу прежний
       const link = a.pulls?.find(l => l.t === b && clock >= l.start)
@@ -525,7 +556,7 @@ function step() {
       const d = Math.hypot(dx, dy) || 0.01, diff = d - want;
       if (diff >= RANGE) continue;
       const nx = dx / d, ny = dy / d, ma = mobility(a), mb = mobility(b);
-      const squeezed = squeeze && (a === squeeze.a && b === squeeze.b || a === squeeze.b && b === squeeze.a);
+      const squeezed = paired(squeeze, a, b) || paired(rushed, a, b);
       if (!squeezed) bounce(a, b, d - a.r - b.r, nx, ny);
       // ближе зазора – отталкивание, дальше – притяжение, слабеющее с расстоянием
       // зажатый круг не притягивается, иначе дальние соседи вдавливают ближних
@@ -609,6 +640,23 @@ function drawTrail(c, tail, m) {
   ctx.fill();
 }
 
+// Круги меньше 30px словно подрагивают целиком: позади них две полупрозрачные копии,
+// расходящиеся в случайном направлении. Срок жизни 0.5с, размах обратен радиусу
+function drawEcho(c, now) {
+  if (!c.echo || now - c.echo.start >= 500)
+    c.echo = { angle: random(0, 2 * Math.PI), start: now - (c.echo ? 0 : random(0, 500)) };
+  const shift = Math.min(c.r, 17.5 / c.r) * Math.sin(Math.PI * Math.max(0, now - c.echo.start) / 500);
+  const stretch = 1 + Math.min(0.4, Math.hypot(c.qx || 0, c.qy || 0));
+  const turn = Math.atan2(c.qy || 0, c.qx || 0) / 2;
+  ctx.fillStyle = `hsl(${c.h} ${c.s}% ${c.l}% / 0.3)`;
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.ellipse(c.x + side * shift * Math.cos(c.echo.angle), c.y + side * shift * Math.sin(c.echo.angle),
+      c.r * stretch, c.r / stretch, turn, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+}
+
 function draw(now) {
   ctx.clearRect(0, 0, W, H);
   // пятна от уничтоженных кругов – под всеми остальными
@@ -617,6 +665,8 @@ function draw(now) {
     const t = Math.max(0, (now - e.start) / e.time);
     soft(e.x, e.y, e.r * (1 + 0.3 * t), 0.2 + 0.8 * t, e.color, 0.6 * (1 - t));
   }
+  // задний план: рисуется раньше всех кругов
+  for (const c of circles) if (c.r < 15 && !calm.matches && (c.merged || now - c.born >= 1200)) drawEcho(c, now);
   for (const c of circles) {
     const age = Math.max(0, now - c.born);
     const t = calm.matches || c.merged ? 1 : Math.min(1, age / 1200);
