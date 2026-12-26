@@ -40,16 +40,48 @@ function measure() {
   maxR = side / 4;
 }
 
+// Сетка для поиска свободного места: мелкие круги по клеткам, крупные отдельным списком
+const CELL = 64, SMALL = 30;
+function buildGrid() {
+  const cols = Math.ceil(W / CELL) + 1, rows = Math.ceil(H / CELL) + 1, cells = [], big = [];
+  const index = (v, n) => Math.max(0, Math.min(n - 1, Math.floor(v / CELL)));
+  for (const c of circles) {
+    if (c.r > SMALL) big.push(c);
+    else (cells[index(c.y, rows) * cols + index(c.x, cols)] ||= []).push(c);
+  }
+  return { cols, rows, cells, big };
+}
+
+// Наибольший радиус нового круга в точке: решение неравенства d - r - c.r >= 2 * gap(r, c.r)
+const room = (x, y, c) => (Math.hypot(x - c.x, y - c.y) - 6 - c.r * (1 + 2 * K)) / (1 + 2 * K);
+function freeRadius(grid, x, y, limit) {
+  for (const c of grid.big) {
+    limit = Math.min(limit, room(x, y, c));
+    if (limit < minR) return limit;
+  }
+  const { cols, rows, cells } = grid;
+  const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
+  // клетки кольцами от точки, пока дальние круги ещё могут что-то ограничить
+  for (let ring = 0; (ring - 1) * CELL <= limit * (1 + 2 * K) + 6 + SMALL * (1 + 2 * K); ring++) {
+    if (ring > cols && ring > rows) break;
+    for (let j = Math.max(0, cy - ring); j <= Math.min(rows - 1, cy + ring); j++) {
+      const edgeRow = Math.abs(j - cy) === ring;
+      for (let i = cx - ring; i <= cx + ring; i += edgeRow ? 1 : 2 * ring || 1) {
+        if (i < 0 || i >= cols) continue;
+        for (const c of cells[j * cols + i] || []) limit = Math.min(limit, room(x, y, c));
+        if (limit < minR) return limit;
+      }
+    }
+  }
+  return limit;
+}
+
 // Место для нового круга: расстояние до соседей вдвое больше обычного
 function findSpot(attempts, avoid) {
+  const grid = buildGrid();
   for (let i = 0; i < attempts; i++) {
     const x = random(minR, W - minR), y = random(minR, H - minR);
-    let limit = Math.min(maxR, x, y, W - x, H - y);
-    for (const c of circles) {
-      // решение неравенства: d - r - c.r >= 2 * gap(r, c.r)
-      limit = Math.min(limit, (Math.hypot(x - c.x, y - c.y) - 6 - c.r * (1 + 2 * K)) / (1 + 2 * K));
-      if (limit < minR) break;
-    }
+    let limit = freeRadius(grid, x, y, Math.min(maxR, x, y, W - x, H - y));
     if (pointer) limit = Math.min(limit, Math.hypot(x - pointer.x, y - pointer.y) - 2);
     if (avoid) limit = Math.min(limit, Math.hypot(x - avoid.x, y - avoid.y) - avoid.r);
     if (limit >= minR) return { x, y, r: random(minR, limit) };
@@ -218,7 +250,19 @@ function attract() {
     for (const l of a.pulls) busy.add(l.t);
   }
   const edge = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) - a.r - b.r;
-  const pick = (a, fits, count) => circles
+  let byX = null;                                // круги по x, строится при первой надобности
+  const around = (a, dist) => {
+    byX ||= circles.map((c, i) => ({ c, i })).sort((p, q) => p.c.x - q.c.x);
+    let lo = 0, hi = byX.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (byX[mid].c.x < a.x - dist) lo = mid + 1; else hi = mid;
+    }
+    const found = [];
+    for (; lo < byX.length && byX[lo].c.x <= a.x + dist; lo++) found.push(byX[lo]);
+    return found.sort((p, q) => p.i - q.i).map(o => o.c);
+  };
+  const pick = (a, dist, fits, count) => around(a, dist)
     .filter(b => !busy.has(b) && !(b.fly > clock) && fits(b))
     .map(b => ({ b, key: -Math.log(Math.random()) * b.r * b.r }))   // мелкие чаще
     .sort((p, q) => p.key - q.key)
@@ -231,7 +275,7 @@ function attract() {
     a.pulls = a.pulls || [];
     const free = Math.round((3 + 7 * Math.min(1, (a.r - HUGE) / 200)) / 2) - a.pulls.length;
     if (free <= 0) continue;
-    for (const b of pick(a, b => b.r <= Math.min(30, a.r / 10) && !(b.rest > clock) && edge(a, b) < a.r, free)) {
+    for (const b of pick(a, 2 * a.r + Math.min(30, a.r / 10), b => b.r <= Math.min(30, a.r / 10) && !(b.rest > clock) && edge(a, b) < a.r, free)) {
       const start = clock + random(0, 0.1);                           // разброс по старту
       b.rest = start + 1.7;                       // отпущенный круг немного отдыхает
       a.pulls.push({ t: b, start, until: start + 1, slow: true });
@@ -245,7 +289,7 @@ function attract() {
     const wait = Math.max(0.5, Math.min(8, 80 / a.r)) * random(0.7, 1.3);
     if (a.next === undefined) a.next = clock + wait;
     if (clock < a.next) continue;
-    const [t] = pick(a, b => b.r <= a.r / 2 && edge(a, b) < 2 * gap(a.r, b.r), 1);
+    const [t] = pick(a, 1.5 * a.r + 2 * gap(a.r, a.r / 2), b => b.r <= a.r / 2 && edge(a, b) < 2 * gap(a.r, b.r), 1);
     a.pulls = t ? [{ t, start: clock, until: clock + 0.5 }] : [];
     // чем крупнее притянутый, тем дольше отдых
     a.next = clock + wait + (t ? 0.5 + t.r / 10 : 0);
@@ -393,24 +437,52 @@ function mergeSwing(c, now) {
   return age < MERGE ? Math.cos(2 * Math.PI * c.merge.f * age / 1000) * (1 - age / MERGE) ** 2 : 0;
 }
 
+// Участок края, где волна отлична от нуля: расстояние по углу от точки удара (от lo до hi)
+function reach(c, w, age) {
+  if (w.type < 3) return [0, Math.PI];
+  const p = age / w.life;
+  if (p >= 1) return [1, 0];                     // волны уже нет
+  const half = Math.PI * c.r, way = (w.speed * age / 1000) % (2 * half);
+  const centre = half - Math.abs(way - half), length = w.rs + (c.r - w.rs) * p;   // половина пакета
+  const soft = w.rs / (w.type === 4 ? 10 : 4);
+  const angle = x => x > 0 ? Math.sqrt((x + soft) ** 2 - soft * soft) / c.r : 0;
+  return [angle(centre - length), Math.min(Math.PI, angle(centre + length))];
+}
+
+const circlePoints = [];                         // по числу точек: [cos, sin, cos, sin, …]
+function directions(n) {
+  return circlePoints[n] ||= Float64Array.from({ length: 2 * n },
+    (_, i) => (i % 2 ? Math.sin : Math.cos)((i >> 1) / n * 2 * Math.PI));
+}
+
 function wavyPath(c, now) {
   const waves = (c.waves || []).filter(w => alive(w, now));
   const n = Math.min(1440, Math.max(96, Math.round(4 * c.r)));
-  const radii = [];
+  const step = 2 * Math.PI / n;
+  const sums = [1, 2, 3, 4].map(() => new Float64Array(n));
+  for (const w of waves) {
+    const age = Math.max(0, now - w.start), sum = sums[w.type - 1];
+    const [lo, hi] = reach(c, w, age);
+    if (hi < lo) continue;
+    const add = i => sum[i] += offset(c, w, i / n * 2 * Math.PI, age);
+    const mid = Math.round(w.phi / step), to = Math.ceil(hi / step) + 1;
+    if (2 * to + 1 >= n) { for (let i = 0; i < n; i++) add(i); continue; }
+    const from = Math.max(0, Math.floor(lo / step) - 1);
+    for (let k = -to; k <= to; k++)
+      if (Math.abs(k) >= from) add((((mid + k) % n) + n) % n);
+  }
+  const radii = new Float64Array(n), cap = share(c);
+  const limit = v => Math.max(-cap, Math.min(cap, v));
   let squares = 0;
   for (let i = 0; i < n; i++) {
-    const sum = [0, 0, 0, 0, 0], cap = share(c);
-    for (const w of waves) {
-      const v = offset(c, w, i / n * 2 * Math.PI, Math.max(0, now - w.start));
-      sum[w.type] += v;
-    }
-    const d = sum.reduce((t, v, type) => t + (type > 2 ? v : Math.max(-cap, Math.min(cap, v))), 0);
+    const d = limit(sums[0][i]) + limit(sums[1][i]) + sums[2][i] + sums[3][i];
     const r = c.r + Math.max(-c.r / 2, Math.min(c.r, d));
-    radii.push(r);
+    radii[i] = r;
     squares += r * r;
   }
   const keep = c.keep = c.r / Math.sqrt(squares / n);      // площадь не меняется
   ctx.beginPath();
+  const dir = directions(n);
   radii.forEach((r, i) => {
     const a = i / n * 2 * Math.PI;
     let R = r * keep;
@@ -419,7 +491,7 @@ function wavyPath(c, now) {
       const k = Math.exp(c.merge.stretch * mergeSwing(c, now));
       R /= Math.hypot(Math.cos(axis) / k, Math.sin(axis) * k);
     }
-    ctx.lineTo(c.x + Math.cos(a) * R, c.y + Math.sin(a) * R);
+    ctx.lineTo(c.x + dir[2 * i] * R, c.y + dir[2 * i + 1] * R);
   });
   ctx.closePath();
 }
